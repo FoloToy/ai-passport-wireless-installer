@@ -204,6 +204,30 @@ static void notify_status(void)
 
 static void set_error(uint8_t error);
 
+/* Pace and retry Wi-Fi scan notifications so dense environments (>=14 APs)
+ * cannot exhaust NimBLE's small mbuf pool and silently drop the 0xFF end marker. */
+static void send_wifi_ap_notify(const uint8_t *packet, size_t len)
+{
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        uint16_t conn = s_conn_handle;
+        if (conn == BLE_HS_CONN_HANDLE_NONE || !s_wifi_list_handle) return;
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(packet, len);
+        if (om) {
+            int rc = ble_gatts_notify_custom(conn, s_wifi_list_handle, om);
+            if (rc == 0) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+                return;
+            }
+            if (rc != BLE_HS_ENOMEM && rc != BLE_HS_EBUSY) {
+                ESP_LOGW(TAG, "Wi-Fi AP notify failed rc=%d", rc);
+                return;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    ESP_LOGW(TAG, "Wi-Fi AP notify dropped after retries (tag=0x%02x)", packet[0]);
+}
+
 static void installation_event(install_event_t event, uint32_t value,
                                const char *text, int8_t rssi)
 {
@@ -216,8 +240,7 @@ static void installation_event(install_event_t event, uint32_t value,
             packet[2] = length;
             memcpy(packet + 3, text, length);
         }
-        struct os_mbuf *om = ble_hs_mbuf_from_flat(packet, 3 + packet[2]);
-        if (om) ble_gatts_notify_custom(s_conn_handle, s_wifi_list_handle, om);
+        send_wifi_ap_notify(packet, 3 + packet[2]);
     } else if (event == INSTALL_EVENT_WIFI_CONNECTING) {
         s_wifi_error = s_incompatible = false;
         s_state = OTA_WIFI_CONNECTING; notify_status();
